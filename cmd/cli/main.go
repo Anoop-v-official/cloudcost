@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
+
 	"github.com/Anoop-v-official/cloudcost/internal/config"
+	"github.com/Anoop-v-official/cloudcost/internal/ignore"
 	"github.com/Anoop-v-official/cloudcost/internal/interactive"
 	"github.com/Anoop-v-official/cloudcost/internal/models"
 	"github.com/Anoop-v-official/cloudcost/internal/reporter"
@@ -16,34 +18,39 @@ import (
 )
 
 var (
-	profile      string
-	region       string
-	roleARN      string
-	output       string
-	verbose      bool
-	snapshotAge  int
-	amiAge       int
-	allRegions   bool
-	outputFile   string
+	profile         string
+	region          string
+	roleARN         string
+	output          string
+	verbose         bool
+	snapshotAge     int
+	amiAge          int
+	allRegions      bool
+	outputFile      string
 	interactiveMode bool
+	costOnly        bool
+	securityOnly    bool
+	noIgnore        bool
 )
 
 func main() {
 	rootCmd := &cobra.Command{
 		Use:   "cloudcost",
-		Short: "☁️  CloudCost — AI-powered cloud cost optimizer",
-		Long: `CloudCost scans your AWS infrastructure for cost optimization opportunities.
-It finds unused resources, oversized instances, and configuration improvements
-that can save you hundreds of dollars per month.`,
+		Short: "☁️  CloudCost — AWS cost optimizer and security auditor",
+		Long: `CloudCost scans your AWS account for cost waste and security
+misconfigurations. Scanning is read-only; the separate fix command can
+apply fixes interactively, one confirmed finding at a time.`,
 	}
 
 	scanCmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Scan AWS account for cost savings",
-		Long:  "Performs a comprehensive scan of your AWS account to find unused resources, oversized instances, and cost optimization opportunities.",
-		RunE:  runScan,
+		Short: "Scan AWS account for cost waste and security issues (read-only)",
+		Long: `Read-only scan. By default both cost and security checks run;
+use --cost or --security to run only one category. Checks that fail
+(e.g. missing IAM permissions) are reported as coverage gaps, never
+silently treated as clean.`,
+		RunE: runScan,
 	}
-
 	scanCmd.Flags().StringVarP(&profile, "profile", "p", "", "AWS CLI profile name")
 	scanCmd.Flags().StringVarP(&region, "region", "r", "", "AWS region to scan (default: profile's region)")
 	scanCmd.Flags().StringVar(&roleARN, "role-arn", "", "IAM Role ARN for cross-account access")
@@ -53,18 +60,25 @@ that can save you hundreds of dollars per month.`,
 	scanCmd.Flags().IntVar(&amiAge, "ami-age", 90, "Flag AMIs older than N days")
 	scanCmd.Flags().BoolVar(&allRegions, "all-regions", false, "Scan all major AWS regions")
 	scanCmd.Flags().StringVar(&outputFile, "save", "", "Save report to file (JSON)")
-	scanCmd.Flags().BoolVar(&interactiveMode, "fix", false, "Interactive fix mode — walk through findings and fix them")
+	scanCmd.Flags().BoolVar(&costOnly, "cost", false, "Run cost checks only")
+	scanCmd.Flags().BoolVar(&securityOnly, "security", false, "Run security checks only")
+	scanCmd.Flags().BoolVar(&noIgnore, "no-ignore", false, "Show findings previously ignored")
+	scanCmd.Flags().BoolVar(&interactiveMode, "fix", false, "Interactive fix mode — walk through cost findings and fix them")
 
 	fixCmd := &cobra.Command{
 		Use:   "fix",
-		Short: "Interactive fix mode — scan and fix issues one by one",
-		Long:  "Scans your AWS account then walks you through each finding, letting you fix, skip, or ignore each one.",
+		Short: "Interactive fix mode — scan cost findings and fix them one by one",
+		Long: `Scans for cost findings, then walks you through each one.
+Nothing runs without you typing 'yes' for that finding. Security
+findings are report-only in this release; fix them using the
+remediation shown by 'cloudcost scan --security'.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			interactiveMode = true
+			costOnly = true
+			securityOnly = false
 			return runScan(cmd, args)
 		},
 	}
-
 	fixCmd.Flags().StringVarP(&profile, "profile", "p", "", "AWS CLI profile name")
 	fixCmd.Flags().StringVarP(&region, "region", "r", "", "AWS region to scan")
 	fixCmd.Flags().StringVar(&roleARN, "role-arn", "", "IAM Role ARN for cross-account access")
@@ -80,23 +94,46 @@ that can save you hundreds of dollars per month.`,
 	}
 }
 
+// collector accumulates findings and per-check coverage.
+type collector struct {
+	findings []models.Finding
+	coverage []models.CoverageEntry
+}
+
+func (c *collector) run(ctx context.Context, name, region string,
+	fn func(context.Context) ([]models.Finding, error)) {
+	found, err := fn(ctx)
+	entry := models.CoverageEntry{Scanner: name, Region: region, Status: "scanned", Findings: len(found)}
+	if err != nil {
+		entry.Status = "failed"
+		entry.Error = err.Error()
+		entry.Findings = 0
+	} else {
+		c.findings = append(c.findings, found...)
+	}
+	c.coverage = append(c.coverage, entry)
+}
+
+func (c *collector) add(found []models.Finding, coverage []models.CoverageEntry) {
+	c.findings = append(c.findings, found...)
+	c.coverage = append(c.coverage, coverage...)
+}
+
 func runScan(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
+	runCost := !securityOnly || costOnly
+	runSecurity := !costOnly || securityOnly
 
-	// Banner
 	cyan := color.New(color.FgCyan, color.Bold)
 	cyan.Println()
 	cyan.Println("  ☁️  CloudCost Scanner")
-	cyan.Println("  Finding money hiding in your AWS account...")
+	cyan.Println("  Finding wasted money and security gaps in your AWS account...")
 	fmt.Println()
 
-	// Load AWS config
 	cfg, err := config.LoadAWSConfig(ctx, profile, region, roleARN)
 	if err != nil {
 		return fmt.Errorf("❌ Failed to load AWS config: %w\n  Make sure your profile/credentials are configured correctly", err)
 	}
-
-	// Get account ID
 	accountID, err := config.GetAccountID(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("❌ Failed to get account ID: %w", err)
@@ -106,199 +143,53 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if profile != "" {
 		fmt.Printf("  👤 Profile: %s\n", profile)
 	}
-
-	// Determine regions to scan
 	regions := []string{cfg.Region}
 	if allRegions {
 		regions = config.GetAllRegions()
 	}
 	fmt.Printf("  🌍 Regions: %v\n", regions)
-	fmt.Println()
+	fmt.Printf("  🔎 Checks: cost=%v security=%v\n\n", runCost, runSecurity)
 
-	var allFindings []models.Finding
-
+	c := &collector{}
 	for _, r := range regions {
 		if len(regions) > 1 {
 			fmt.Printf("  🔍 Scanning %s...\n", r)
 		}
-
-		// --- EBS Scans ---
-		fmt.Printf("    📦 Scanning EBS volumes & snapshots...")
-		ebsScanner := scanner.NewEBSScanner(cfg, r)
-
-		findings, err := ebsScanner.ScanUnattachedVolumes(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
+		if runCost {
+			scanCostRegion(ctx, cfg, r, c)
 		}
-
-		findings, err = ebsScanner.ScanGP2Volumes(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
+		if runSecurity {
+			fmt.Printf("    🛡️  Running security checks...")
+			found, coverage := scanner.NewSecurityScanner(cfg, r).ScanRegion(ctx)
+			c.add(found, coverage)
+			color.New(color.FgGreen).Println(" ✓")
 		}
-
-		findings, err = ebsScanner.ScanOldSnapshots(ctx, snapshotAge)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		findings, err = ebsScanner.ScanOversizedVolumes(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- EC2 Scans ---
-		fmt.Printf("    🖥️  Scanning EC2 instances & IPs...")
-		ec2Scanner := scanner.NewEC2Scanner(cfg, r)
-
-		findings, err = ec2Scanner.ScanUnusedElasticIPs(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		findings, err = ec2Scanner.ScanUnderutilizedInstances(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		findings, err = ec2Scanner.ScanStoppedInstancesWithVolumes(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		findings, err = ec2Scanner.ScanOldAMIs(ctx, amiAge)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- Network Scans ---
-		fmt.Printf("    🌐 Scanning Load Balancers & NAT Gateways...")
-		netScanner := scanner.NewNetworkScanner(cfg, r)
-
-		findings, err = netScanner.ScanNATGateways(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		findings, err = netScanner.ScanIdleLoadBalancers(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		findings, err = netScanner.ScanOrphanedTargetGroups(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- Right-Sizing Scans ---
-		fmt.Printf("    ⚡ Analyzing instance right-sizing...")
-		rightSizeScanner := scanner.NewRightSizeScanner(cfg, r)
-
-		findings, err = rightSizeScanner.ScanOverProvisioned(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- Schedule Scans ---
-		fmt.Printf("    🕐 Detecting auto-stop/start candidates...")
-		scheduleScanner := scanner.NewScheduleScanner(cfg, r)
-
-		findings, err = scheduleScanner.ScanScheduleCandidates(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- RDS/DocumentDB Scans ---
-		fmt.Printf("    🗄️  Scanning RDS & DocumentDB...")
-		rdsScanner := scanner.NewRDSScanner(cfg, r)
-
-		findings, err = rdsScanner.ScanIdleRDSInstances(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		findings, err = rdsScanner.ScanDocumentDBClusters(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- EKS Scans ---
-		fmt.Printf("    ☸️  Scanning EKS clusters...")
-		eksScanner := scanner.NewEKSScanner(cfg, r)
-
-		findings, err = eksScanner.ScanEKSClusters(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- S3 Scans ---
-		fmt.Printf("    🪣 Scanning S3 buckets...")
-		s3Scanner := scanner.NewS3Scanner(cfg, r)
-
-		findings, err = s3Scanner.ScanS3Buckets(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- Lambda Scans ---
-		fmt.Printf("    ⚡ Scanning Lambda functions...")
-		lambdaScanner := scanner.NewLambdaScanner(cfg, r)
-
-		findings, err = lambdaScanner.ScanLambdaFunctions(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- CloudWatch Logs Scans ---
-		fmt.Printf("    📝 Scanning CloudWatch Log groups...")
-		cwLogsScanner := scanner.NewCloudWatchLogsScanner(cfg, r)
-
-		findings, err = cwLogsScanner.ScanLogGroups(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
-		color.New(color.FgGreen).Println(" ✓")
-
-		// --- ElastiCache Scans ---
-		fmt.Printf("    🔴 Scanning ElastiCache clusters...")
-		ecScanner := scanner.NewElastiCacheScanner(cfg, r)
-
-		findings, err = ecScanner.ScanElastiCacheClusters(ctx)
-		if err == nil {
-			allFindings = append(allFindings, findings...)
-		}
-
+	}
+	if runSecurity {
+		// IAM, S3 and CloudTrail are account-global: run once, not per region.
+		fmt.Printf("    🛡️  Running global security checks (IAM, S3, CloudTrail)...")
+		found, coverage := scanner.NewSecurityScanner(cfg, regions[0]).ScanGlobal(ctx)
+		c.add(found, coverage)
 		color.New(color.FgGreen).Println(" ✓")
 	}
 
-	// Build report
-	report := buildReport(accountID, allFindings)
+	findings := c.findings
+	ignored := 0
+	if !noIgnore {
+		if store, err := loadIgnoreStore(); err == nil {
+			findings, ignored = store.Filter(findings)
+		} else {
+			fmt.Fprintf(os.Stderr, "  ⚠️  Could not load ignore list: %v\n", err)
+		}
+	}
 
-	// Interactive fix mode
+	report := models.BuildReport(accountID, findings, c.coverage, ignored)
+
 	if interactiveMode {
 		interactive.RunInteractive(report, profile, region)
 		return nil
 	}
 
-	// Output
 	fmt.Println()
 	switch output {
 	case "json":
@@ -309,38 +200,84 @@ func runScan(cmd *cobra.Command, args []string) error {
 		reporter.PrintReport(report)
 	}
 
-	// Save to file if requested
 	if outputFile != "" {
 		if err := reporter.SaveJSON(report, outputFile); err != nil {
 			return fmt.Errorf("failed to save report: %w", err)
 		}
 		fmt.Printf("  💾 Report saved to %s\n\n", outputFile)
 	}
-
 	return nil
 }
 
-func buildReport(accountID string, findings []models.Finding) models.ScanReport {
-	report := models.ScanReport{
-		AccountID:     accountID,
-		ScanDate:      time.Now(),
-		TotalFindings: len(findings),
-		Findings:      findings,
+func loadIgnoreStore() (*ignore.Store, error) {
+	path, err := ignore.DefaultPath()
+	if err != nil {
+		return nil, err
 	}
+	return ignore.Load(path)
+}
 
-	for _, f := range findings {
-		report.TotalSavings += f.MonthlyCost
-		switch f.Severity {
-		case models.SeverityCritical:
-			report.CriticalCount++
-		case models.SeverityHigh:
-			report.HighCount++
-		case models.SeverityMedium:
-			report.MediumCount++
-		case models.SeverityLow:
-			report.LowCount++
-		}
-	}
+func scanCostRegion(ctx context.Context, cfg aws.Config, r string, c *collector) {
+	green := color.New(color.FgGreen)
 
-	return report
+	fmt.Printf("    📦 Scanning EBS volumes & snapshots...")
+	ebs := scanner.NewEBSScanner(cfg, r)
+	c.run(ctx, "cost:ebs-unattached", r, ebs.ScanUnattachedVolumes)
+	c.run(ctx, "cost:ebs-gp2", r, ebs.ScanGP2Volumes)
+	c.run(ctx, "cost:ebs-old-snapshots", r, func(ctx context.Context) ([]models.Finding, error) {
+		return ebs.ScanOldSnapshots(ctx, snapshotAge)
+	})
+	c.run(ctx, "cost:ebs-oversized", r, ebs.ScanOversizedVolumes)
+	green.Println(" ✓")
+
+	fmt.Printf("    🖥️  Scanning EC2 instances & IPs...")
+	ec2s := scanner.NewEC2Scanner(cfg, r)
+	c.run(ctx, "cost:elastic-ips", r, ec2s.ScanUnusedElasticIPs)
+	c.run(ctx, "cost:ec2-underutilized", r, ec2s.ScanUnderutilizedInstances)
+	c.run(ctx, "cost:ec2-stopped", r, ec2s.ScanStoppedInstancesWithVolumes)
+	c.run(ctx, "cost:old-amis", r, func(ctx context.Context) ([]models.Finding, error) {
+		return ec2s.ScanOldAMIs(ctx, amiAge)
+	})
+	green.Println(" ✓")
+
+	fmt.Printf("    🌐 Scanning Load Balancers & NAT Gateways...")
+	net := scanner.NewNetworkScanner(cfg, r)
+	c.run(ctx, "cost:nat-gateways", r, net.ScanNATGateways)
+	c.run(ctx, "cost:idle-load-balancers", r, net.ScanIdleLoadBalancers)
+	c.run(ctx, "cost:orphaned-target-groups", r, net.ScanOrphanedTargetGroups)
+	green.Println(" ✓")
+
+	fmt.Printf("    ⚡ Analyzing instance right-sizing...")
+	c.run(ctx, "cost:right-sizing", r, scanner.NewRightSizeScanner(cfg, r).ScanOverProvisioned)
+	green.Println(" ✓")
+
+	fmt.Printf("    🕐 Detecting auto-stop/start candidates...")
+	c.run(ctx, "cost:scheduling", r, scanner.NewScheduleScanner(cfg, r).ScanScheduleCandidates)
+	green.Println(" ✓")
+
+	fmt.Printf("    🗄️  Scanning RDS & DocumentDB...")
+	rds := scanner.NewRDSScanner(cfg, r)
+	c.run(ctx, "cost:rds-idle", r, rds.ScanIdleRDSInstances)
+	c.run(ctx, "cost:documentdb", r, rds.ScanDocumentDBClusters)
+	green.Println(" ✓")
+
+	fmt.Printf("    ☸️  Scanning EKS clusters...")
+	c.run(ctx, "cost:eks", r, scanner.NewEKSScanner(cfg, r).ScanEKSClusters)
+	green.Println(" ✓")
+
+	fmt.Printf("    🪣 Scanning S3 buckets...")
+	c.run(ctx, "cost:s3", r, scanner.NewS3Scanner(cfg, r).ScanS3Buckets)
+	green.Println(" ✓")
+
+	fmt.Printf("    ⚡ Scanning Lambda functions...")
+	c.run(ctx, "cost:lambda", r, scanner.NewLambdaScanner(cfg, r).ScanLambdaFunctions)
+	green.Println(" ✓")
+
+	fmt.Printf("    📝 Scanning CloudWatch Log groups...")
+	c.run(ctx, "cost:cloudwatch-logs", r, scanner.NewCloudWatchLogsScanner(cfg, r).ScanLogGroups)
+	green.Println(" ✓")
+
+	fmt.Printf("    🔴 Scanning ElastiCache clusters...")
+	c.run(ctx, "cost:elasticache", r, scanner.NewElastiCacheScanner(cfg, r).ScanElastiCacheClusters)
+	green.Println(" ✓")
 }

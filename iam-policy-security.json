@@ -1,0 +1,40 @@
+{
+    "Statement": [
+        {
+            "Action": [
+                "sts:GetCallerIdentity",
+                "ec2:DescribeSecurityGroups",
+                "ec2:DescribeVolumes",
+                "ec2:DescribeSnapshots",
+                "ec2:DescribeSnapshotAttribute",
+                "ec2:DescribeInstances",
+                "ec2:DescribeVpcs",
+                "ec2:DescribeFlowLogs",
+                "rds:DescribeDBInstances",
+                "s3:ListAllMyBuckets",
+                "s3:GetBucketLocation",
+                "s3:GetBucketPolicyStatus",
+                "s3:GetPublicAccessBlock",
+                "iam:GetAccountSummary",
+                "iam:ListUsers",
+                "iam:GetLoginProfile",
+                "iam:ListMFADevices",
+                "iam:ListAccessKeys",
+                "iam:ListAttachedUserPolicies",
+                "cloudtrail:DescribeTrails",
+                "kms:ListKeys",
+                "kms:DescribeKey",
+                "kms:GetKeyRotationStatus",
+                "acm:ListCertificates",
+                "acm:DescribeCertificate",
+                "guardduty:ListDetectors",
+                "securityhub:DescribeHub",
+                "config:DescribeConfigurationRecorders"
+            ],
+            "Effect": "Allow",
+            "Resource": "*",
+            "Sid": "CloudCostSecurityReadOnly"
+        }
+    ],
+    "Version": "2012-10-17"
+}
