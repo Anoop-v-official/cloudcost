@@ -1,7 +1,7 @@
 <p align="center">
   <h1 align="center">☁️ CloudCost</h1>
   <p align="center">
-    <strong>Find hidden money in your AWS account in seconds.</strong>
+    <strong>Find wasted money and security gaps in your AWS account in seconds.</strong>
   </p>
   <p align="center">
     <a href="#installation">Installation</a> •
@@ -14,7 +14,7 @@
 
 ---
 
-CloudCost is an open-source CLI tool that scans your AWS infrastructure and finds cost optimization opportunities — unused resources, oversized instances, idle databases, and forgotten snapshots that are silently draining your budget.
+CloudCost is an open-source CLI tool that scans your AWS account for **cost waste** (unused resources, oversized instances, idle databases, forgotten snapshots) and **security misconfigurations** (public databases and buckets, open security groups, missing MFA, no CloudTrail, and more).
 
 ## Why CloudCost?
 
@@ -24,9 +24,33 @@ Most teams don't realize they're overspending until the monthly bill arrives. Cl
 - ⚡ **Right-sizing analysis** with 14-day CPU/memory metrics
 - 🕐 **Auto-stop/start recommendations** for dev/staging environments
 - 🔧 **Copy-paste CLI commands** to fix every issue instantly
-- 🔒 **Read-only** — CloudCost never modifies your infrastructure
+- 🛡️ **Security audit** — misconfiguration checks mapped to CIS / AWS FSBP controls
+- 🔒 **Read-only scan** — `cloudcost scan` never modifies anything; fixes happen only in the separate, confirmation-gated `cloudcost fix` mode
+- ⚠️ **Honest coverage** — checks that fail (e.g. missing permissions) are reported as coverage gaps, never silently treated as clean
 
 ## What It Scans
+
+By default one scan runs **both** cost and security checks. Use `--cost` or `--security` to run only one category.
+
+### Security checks
+
+| Area | What It Catches |
+|---|---|
+| **Security Groups** | SSH/RDP/database ports open to `0.0.0.0/0` or `::/0` |
+| **S3** | Public buckets, missing/weak Block Public Access |
+| **RDS** | Publicly accessible instances, unencrypted storage |
+| **EBS** | Unencrypted volumes, public snapshots |
+| **IAM** | Root MFA off, root access keys, console users without MFA, access keys older than 90 days, `AdministratorAccess` on users |
+| **CloudTrail** | No trail, no multi-region trail, log validation off |
+| **EC2** | IMDSv1 allowed |
+| **KMS** | Customer key rotation off |
+| **VPC** | No flow logs |
+| **ACM** | Certificates expiring within 30 days |
+| **GuardDuty / Security Hub / Config** | Not enabled in the region |
+
+Security findings include evidence, remediation, and CIS / AWS Foundational Security Best Practices references. This is configuration auditing — it does not scan your servers or containers for CVEs.
+
+### Cost checks
 
 | Scanner | What It Catches | Example Savings |
 |---|---|---|
@@ -48,13 +72,13 @@ Most teams don't realize they're overspending until the monthly bill arrives. Cl
 ## Installation
 
 ### Prerequisites
-- Go 1.22 or later
+- Go 1.23 or later
 - AWS CLI configured with credentials
 
 ### From source
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/cloudcost.git
+git clone https://github.com/Anoop-v-official/cloudcost.git
 cd cloudcost
 go mod tidy
 make build
@@ -115,6 +139,13 @@ cloudcost scan --profile myprofile --output json
 # Save report to file
 cloudcost scan --profile myprofile --save report.json
 
+# Cost checks only / security checks only
+cloudcost scan --cost
+cloudcost scan --security
+
+# Show findings you previously ignored in fix mode
+cloudcost scan --no-ignore
+
 # Cross-account scan via IAM role
 cloudcost scan --role-arn arn:aws:iam::123456789012:role/CloudCostReadOnly
 
@@ -174,7 +205,7 @@ cloudcost scan --snapshot-age 60 --ami-age 180
 
 ## Required IAM Permissions
 
-CloudCost needs **read-only** access. It never creates, modifies, or deletes anything. See `iam-policy.json` for the full policy.
+Scanning needs **read-only** access: `iam-policy.json` for cost checks and `iam-policy-security.json` for security checks (attach both for a full scan). `cloudcost scan` never creates, modifies, or deletes anything. The separate `cloudcost fix` mode can apply cost fixes, but only after you type `yes` for each finding, and it needs the write permissions in `iam-policy-fix.json`. Ignoring a finding in fix mode saves it to `~/.cloudcost/ignore.json` so it does not reappear.
 
 <details>
 <summary>View full IAM policy</summary>
@@ -254,7 +285,7 @@ cloudcost/
 4. **Reports** findings sorted by severity with exact monthly savings
 5. **Provides** copy-paste CLI commands to fix each issue
 
-CloudCost uses only `Describe*`, `List*`, and `Get*` API calls. It will never create, modify, or delete any resource in your account.
+Scanning uses only `Describe*`, `List*`, and `Get*` API calls. Savings are deduplicated per resource, so overlapping scanners cannot double-count the same waste. Only `cloudcost fix` changes resources, one confirmed finding at a time, executing the AWS CLI with argument arrays — never through a shell.
 
 ## Roadmap
 
@@ -269,8 +300,9 @@ CloudCost uses only `Describe*`, `List*`, and `Get*` API calls. It will never cr
 - [x] Lambda function scanner
 - [x] CloudWatch Logs scanner
 - [x] ElastiCache scanner
-- [ ] AI-powered analysis
-- [ ] HTML report export
+- [x] Security misconfiguration audit (Phase 1)
+- [ ] AWS Inspector CVE findings
+- [ ] HTML/PDF report export
 - [ ] Slack/Email notifications
 - [ ] Multi-cloud support (GCP, Azure)
 - [ ] Web dashboard (SaaS)

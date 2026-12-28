@@ -8,8 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fatih/color"
+	"github.com/Anoop-v-official/cloudcost/internal/ignore"
 	"github.com/Anoop-v-official/cloudcost/internal/models"
+	"github.com/fatih/color"
 )
 
 var (
@@ -125,7 +126,11 @@ func RunInteractive(report models.ScanReport, profile, region string) []FixResul
 			skippedCount++
 			results = append(results, FixResult{Finding: finding, Action: "skipped"})
 		case "ignore":
-			dim.Println("  🔇 Ignored — won't show again")
+			if err := persistIgnore(finding); err != nil {
+				red.Printf("  ❌ Could not save ignore list: %s\n", err)
+			} else {
+				dim.Println("  🔇 Ignored — saved to ~/.cloudcost/ignore.json, won't show again")
+			}
 			ignoredCount++
 			results = append(results, FixResult{Finding: finding, Action: "ignored"})
 		case "quit":
@@ -193,78 +198,62 @@ func promptAction(reader *bufio.Reader, finding models.Finding, profile string) 
 	}
 }
 
+func persistIgnore(finding models.Finding) error {
+	path, err := ignore.DefaultPath()
+	if err != nil {
+		return err
+	}
+	store, err := ignore.Load(path)
+	if err != nil {
+		return err
+	}
+	return store.Add(finding)
+}
+
 func executeFix(finding models.Finding, profile string, reader *bufio.Reader) error {
-	// Safety confirmation for destructive actions
+	// Parse into argument arrays first. Commands never run through a
+	// shell, so resource names cannot inject extra commands.
+	commands, err := ParseCommands(finding.CLICommand)
+	if err != nil {
+		return err
+	}
+
 	fmt.Println()
 	yellow.Println("  ⚠️  Confirmation required")
 	fmt.Printf("  This will execute:\n")
-
-	// Show only the actual commands (not comments)
-	commands := extractCommands(finding.CLICommand)
-	for _, cmd := range commands {
-		red.Printf("    $ %s\n", cmd)
+	for _, argv := range commands {
+		red.Printf("    $ %s\n", strings.Join(argv, " "))
 	}
 	fmt.Println()
 
 	fmt.Print("  Type 'yes' to confirm: ")
 	input, _ := reader.ReadString('\n')
 	input = strings.TrimSpace(strings.ToLower(input))
-
 	if input != "yes" {
 		dim.Println("  Cancelled.")
 		return nil
 	}
 
-	// Execute each command
-	for _, cmdStr := range commands {
-		// Add profile if not already present
-		if profile != "" && !strings.Contains(cmdStr, "--profile") {
-			cmdStr = cmdStr + " --profile " + profile
-		}
-
-		fmt.Printf("  Executing: %s\n", cmdStr)
-
-		cmd := exec.Command("bash", "-c", cmdStr)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("command failed: %s — %w", cmdStr, err)
-		}
-	}
-
-	return nil
-}
-
-func extractCommands(cliCommand string) []string {
-	var commands []string
-	for _, line := range strings.Split(cliCommand, "\n") {
-		line = strings.TrimSpace(line)
-		// Skip empty lines and comments
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		// Handle line continuations
-		if strings.HasSuffix(line, "\\") {
-			// Find the full command across continuation lines
-			continue
-		}
-		commands = append(commands, line)
-	}
-
-	// Rejoin continuation lines
-	if len(commands) == 0 {
-		// Try treating the whole thing as one command
-		cleaned := strings.ReplaceAll(cliCommand, "\\\n", " ")
-		for _, line := range strings.Split(cleaned, "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" && !strings.HasPrefix(line, "#") {
-				commands = append(commands, line)
+	for _, argv := range commands {
+		args := append([]string{}, argv[1:]...)
+		hasProfile := false
+		for _, a := range args {
+			if a == "--profile" {
+				hasProfile = true
 			}
 		}
+		if profile != "" && !hasProfile {
+			args = append(args, "--profile", profile)
+		}
+		fmt.Printf("  Executing: aws %s\n", strings.Join(args, " "))
+		cmd := exec.Command("aws", args...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("command failed: aws %s — %w", strings.Join(args, " "), err)
+		}
 	}
-
-	return commands
+	return nil
 }
 
 func copyToClipboard(text string) {
@@ -275,7 +264,7 @@ func copyToClipboard(text string) {
 	}{
 		{"xclip", []string{"-selection", "clipboard"}},
 		{"xsel", []string{"--clipboard", "--input"}},
-		{"pbcopy", nil}, // macOS
+		{"pbcopy", nil},   // macOS
 		{"clip.exe", nil}, // WSL
 	}
 

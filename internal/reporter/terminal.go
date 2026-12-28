@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fatih/color"
 	"github.com/Anoop-v-official/cloudcost/internal/models"
+	"github.com/fatih/color"
 )
 
 var (
@@ -30,7 +30,8 @@ func PrintReport(report models.ScanReport) {
 	fmt.Println()
 
 	if len(report.Findings) == 0 {
-		green.Println("  ✅ No cost optimization findings! Your infrastructure looks clean.")
+		green.Println("  ✅ No findings! Your infrastructure looks clean.")
+		printCoverage(report)
 		fmt.Println()
 		return
 	}
@@ -38,6 +39,11 @@ func PrintReport(report models.ScanReport) {
 	// Summary
 	white.Printf("  💰 Total Potential Savings: ")
 	red.Printf("$%.2f/month ($%.2f/year)\n", report.TotalSavings, report.TotalSavings*12)
+	fmt.Printf("  💸 Cost findings: %d   🛡️  Security findings: %d", report.CostCount, report.SecurityCount)
+	if report.IgnoredCount > 0 {
+		dim.Printf("   🔇 Ignored: %d", report.IgnoredCount)
+	}
+	fmt.Println()
 	fmt.Printf("  📊 Findings: %d total", report.TotalFindings)
 	if report.CriticalCount > 0 {
 		red.Printf(" | %d critical", report.CriticalCount)
@@ -69,6 +75,8 @@ func PrintReport(report models.ScanReport) {
 	printSeverityGroup(report.Findings, models.SeverityHigh, "🟡 HIGH — Recommended", yellow)
 	printSeverityGroup(report.Findings, models.SeverityMedium, "🟢 MEDIUM — Optimize", green)
 	printSeverityGroup(report.Findings, models.SeverityLow, "💤 LOW — Cleanup", dim)
+
+	printCoverage(report)
 
 	// Footer
 	fmt.Println()
@@ -112,7 +120,10 @@ func printSeverityGroup(findings []models.Finding, severity models.Severity, hea
 			red.Printf(" $%.2f/mo", f.MonthlyCost)
 		}
 		fmt.Println()
-		dim.Printf("     %s [%s]\n", f.ResourceID, f.Region)
+		dim.Printf("     %s [%s] (%s)\n", f.ResourceID, f.Region, f.EffectiveCategory())
+		if f.Evidence != "" {
+			dim.Printf("     Evidence: %s\n", f.Evidence)
+		}
 		fmt.Printf("     → %s\n", f.Action)
 		fmt.Printf("     $ %s\n", f.CLICommand)
 		fmt.Println()
@@ -152,4 +163,19 @@ func severityOrder(s models.Severity) int {
 	default:
 		return 4
 	}
+}
+
+// printCoverage surfaces checks that failed (e.g. missing IAM permissions).
+// A failed check is a blind spot, not a pass.
+func printCoverage(report models.ScanReport) {
+	failed := report.FailedCoverage()
+	if len(failed) == 0 {
+		return
+	}
+	fmt.Println()
+	yellow.Printf("  ⚠️  Coverage gaps: %d check(s) could not run — results are incomplete\n", len(failed))
+	for _, c := range failed {
+		dim.Printf("     ✗ %s [%s]: %s\n", c.Scanner, c.Region, c.Error)
+	}
+	fmt.Println()
 }
