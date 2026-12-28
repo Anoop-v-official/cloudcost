@@ -287,6 +287,64 @@ cloudcost/
 
 Scanning uses only `Describe*`, `List*`, and `Get*` API calls. Savings are deduplicated per resource, so overlapping scanners cannot double-count the same waste. Only `cloudcost fix` changes resources, one confirmed finding at a time, executing the AWS CLI with argument arrays — never through a shell.
 
+## Web App (MVP)
+
+The same cost + security engine, as a web dashboard: sign up, connect an AWS
+account with a read-only IAM role, run scans, see waste $/month, security
+score, findings with evidence/remediation, coverage gaps, scan history and
+trend vs the previous scan. Printable report view included (Print → PDF).
+
+### Run locally
+
+```bash
+go run ./cmd/server            # http://localhost:8080
+# or: docker compose up --build
+```
+
+### Configuration (environment)
+
+| Variable | Purpose |
+|---|---|
+| `PORT` | Listen port (default `8080`) |
+| `DATA_DIR` | Data directory (default `./data`) |
+| `ENV=production` | Enables production gates |
+| `SESSION_SECRET` | Required (32+ chars) in production; server refuses to start without it |
+| `BASE_URL` | Public URL; `https://…` enables Secure cookies |
+| `CLOUDCOST_PRINCIPAL_ARN` | IAM principal customers trust in their role trust policy |
+
+### Deploy (Oracle VM / any Docker host)
+
+```bash
+SESSION_SECRET=$(openssl rand -hex 32) \
+BASE_URL=https://cloudcost.example.com \
+CLOUDCOST_PRINCIPAL_ARN=arn:aws:iam::<your-account>:role/CloudCostServer \
+docker compose up -d --build
+```
+
+Put it behind HTTPS (Caddy/nginx) before real users sign up.
+
+### Security model
+
+- **No AWS keys stored.** Customers create a read-only IAM role (CloudFormation
+  template or manual console steps in the UI) trusting the CloudCost server
+  principal with a unique per-connection **ExternalId** (confused-deputy
+  protection). The server assumes that role per scan; credentials are
+  short-lived STS sessions.
+- Passwords hashed with PBKDF2-HMAC-SHA256 (210k iterations, per-user salt).
+- Sessions are random tokens; only their SHA-256 hash is stored. Cookies are
+  HttpOnly + SameSite=Lax (+ Secure behind HTTPS). State-changing API calls
+  require a per-session CSRF token.
+- Storage is a single JSON file with atomic writes (`DATA_DIR/cloudcost.json`,
+  mode 0600) — right-sized for a single-instance MVP. Migration path:
+  Postgres tables for users/connections/scans with the report as JSONB when
+  multi-instance, billing or scheduled scans arrive.
+
+### Intentionally deferred
+
+Billing, scheduled scans, email/Slack alerts, multi-account per user, PDF
+generation beyond the print view, password reset, and AWS Inspector CVE
+findings.
+
 ## Roadmap
 
 - [x] EBS volume & snapshot scanner
@@ -305,7 +363,7 @@ Scanning uses only `Describe*`, `List*`, and `Get*` API calls. Savings are dedup
 - [ ] HTML/PDF report export
 - [ ] Slack/Email notifications
 - [ ] Multi-cloud support (GCP, Azure)
-- [ ] Web dashboard (SaaS)
+- [x] Web dashboard MVP (self-hosted)
 
 ## Contributing
 

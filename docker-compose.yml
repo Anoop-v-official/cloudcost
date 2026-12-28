@@ -1,0 +1,19 @@
+services:
+  cloudcost:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ENV: production
+      # Generate: openssl rand -hex 32
+      SESSION_SECRET: "${SESSION_SECRET:?set SESSION_SECRET}"
+      BASE_URL: "${BASE_URL:-http://localhost:8080}"
+      # IAM principal (role/user ARN) customers trust; this identity's
+      # credentials must be available to the container (env or instance role).
+      CLOUDCOST_PRINCIPAL_ARN: "${CLOUDCOST_PRINCIPAL_ARN:-}"
+      DATA_DIR: /data
+    volumes:
+      - cloudcost-data:/data
+volumes:
+  cloudcost-data:

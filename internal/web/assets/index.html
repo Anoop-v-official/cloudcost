@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudCost — AWS cost + security audit</title>
+<style>
+:root{--bg:#0b1220;--panel:#111a2e;--panel2:#16233c;--line:#22345a;--text:#e6edf7;--muted:#93a5c4;--accent:#38bdf8;--green:#34d399;--amber:#fbbf24;--red:#f87171}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{display:flex;justify-content:space-between;align-items:center;padding:14px 22px;border-bottom:1px solid var(--line)}
+.logo{font-weight:800;font-size:20px}.logo span{color:var(--accent)}
+main{max-width:1100px;margin:0 auto;padding:24px 18px 60px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.stat .label{color:var(--muted);font-size:13px}.stat .value{font-size:32px;font-weight:800;margin:6px 0}.stat .sub{color:var(--muted);font-size:13px}
+input,select{width:100%;padding:11px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);color:var(--text);margin:6px 0 12px}
+button{background:var(--accent);color:#04263b;border:0;border-radius:9px;padding:11px 18px;font-weight:700;cursor:pointer}
+button.secondary{background:transparent;color:var(--accent);border:1px solid var(--accent)}
+button:disabled{opacity:.5;cursor:default}
+a{color:var(--accent)} .muted{color:var(--muted)} .err{color:var(--red)} .ok{color:var(--green)}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.sev{font-weight:800;font-size:12px}.CRITICAL{color:var(--red)}.HIGH{color:var(--amber)}.MEDIUM{color:#facc15}.LOW{color:var(--muted)}
+code{background:var(--panel2);padding:2px 6px;border-radius:6px;word-break:break-all}
+pre{background:var(--panel2);padding:12px;border-radius:9px;overflow:auto;font-size:12px}
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.filters button{padding:7px 12px}
+.hidden{display:none} details{margin-top:6px} summary{cursor:pointer;color:var(--accent)}
+@media print{header,.noprint{display:none}body{background:#fff;color:#111}.card{border-color:#ccc;background:#fff}}
+</style></head><body>
+<header><div class="logo">☁️ Cloud<span>Cost</span></div>
+<div id="userbar" class="hidden"><span id="who" class="muted"></span> <button class="secondary" onclick="logout()">Sign out</button></div></header>
+<main>
+<section id="auth" class="card hidden" style="max-width:440px;margin:40px auto">
+<h2 id="authtitle">Sign in</h2>
+<p class="muted">Find AWS waste and security gaps. Read-only role, no AWS keys stored.</p>
+<label>Email<input id="email" type="email" autocomplete="email"></label>
+<label>Password<input id="password" type="password" autocomplete="current-password"></label>
+<p id="autherr" class="err"></p>
+<button id="authbtn" onclick="submitAuth()">Sign in</button>
+<p class="muted"><a href="#" onclick="toggleAuth(event)" id="authtoggle">New here? Create account</a></p>
+</section>
+
+<section id="app" class="hidden">
+<div class="card noprint" id="connectcard">
+<h2>1 · Connect AWS (read-only)</h2>
+<p class="muted">Create the role in your account, then paste its ARN. Your unique ExternalId:</p>
+<p><code id="externalid">…</code></p>
+<p>
+<a href="/api/connection/cloudformation.yaml">⬇ CloudFormation template</a> ·
+<a href="/api/connection/policy.json">⬇ Read-only policy JSON</a>
+</p>
+<details><summary>Manual console steps</summary>
+<ol class="muted">
+<li>IAM → Roles → Create role → Another AWS account.</li>
+<li>Account/principal: <code id="principal">set by operator</code></li>
+<li>Require external ID: paste the ExternalId above.</li>
+<li>Attach a policy created from the downloaded read-only policy JSON.</li>
+<li>Name it <code>CloudCostReadOnly</code>, copy the role ARN below.</li></ol></details>
+<label>Role ARN<input id="rolearn" placeholder="arn:aws:iam::123456789012:role/CloudCostReadOnly"></label>
+<label>Region<select id="region">
+<option>ap-south-1</option><option>us-east-1</option><option>us-west-2</option>
+<option>eu-west-1</option><option>ap-southeast-1</option><option>ap-southeast-2</option>
+</select></label>
+<label><input type="checkbox" id="allregions" style="width:auto"> Scan all major regions</label>
+<p id="connstatus"></p>
+<button onclick="saveAndValidate()">Save &amp; validate connection</button>
+</div>
+
+<div class="card noprint">
+<h2>2 · Scan</h2>
+<p class="muted" id="scanstatus">No scan yet.</p>
+<button id="scanbtn" onclick="startScan()">Run cost + security scan</button>
+<button class="secondary" onclick="window.print()">Print / save report PDF</button>
+</div>
+
+<div class="grid" id="stats"></div>
+<div class="card hidden" id="trendcard"><h3>Trend vs previous scan</h3><p id="trend"></p></div>
+<div class="card hidden" id="gapcard"><h3>⚠️ Coverage gaps</h3>
+<p class="muted">These checks did not run (usually missing permissions). They are <b>not</b> clean results.</p>
+<div id="gaps"></div></div>
+
+<div class="card hidden" id="findingscard">
+<h3>Findings</h3>
+<div class="filters noprint">
+<button onclick="setFilter('all')">All</button><button onclick="setFilter('cost')">💸 Cost</button>
+<button onclick="setFilter('security')">🛡️ Security</button>
+<button onclick="setFilter('CRITICAL')">Critical</button><button onclick="setFilter('HIGH')">High</button>
+</div>
+<div style="overflow:auto"><table><thead><tr><th>Severity</th><th>Finding</th><th>Resource</th><th>$/mo</th></tr></thead>
+<tbody id="findings"></tbody></table></div>
+</div>
+
+<div class="card"><h3>Scan history</h3><div id="history" class="muted">—</div></div>
+</section>
+</main>
+<script>
+let csrf="", mode="login", filter="all", report=null;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(path,opts={}){opts.headers={"Content-Type":"application/json","X-CSRF-Token":csrf,...(opts.headers||{})};
+ const r=await fetch(path,opts); const d=await r.json().catch(()=>({}));
+ if(!r.ok) throw new Error(d.error||("HTTP "+r.status)); return d;}
+function toggleAuth(e){e.preventDefault();mode=mode==="login"?"signup":"login";
+ $("authtitle").textContent=mode==="login"?"Sign in":"Create account";
+ $("authbtn").textContent=mode==="login"?"Sign in":"Create account";
+ $("authtoggle").textContent=mode==="login"?"New here? Create account":"Already have an account? Sign in";}
+async function submitAuth(){try{const d=await api("/api/"+mode,{method:"POST",body:JSON.stringify({email:$("email").value,password:$("password").value})});
+ csrf=d.csrf_token;showApp(d.email);}catch(e){$("autherr").textContent=e.message;}}
+async function logout(){await api("/api/logout",{method:"POST",body:"{}"});location.reload();}
+function showApp(email){$("auth").classList.add("hidden");$("app").classList.remove("hidden");
+ $("userbar").classList.remove("hidden");$("who").textContent=email;load();}
+async function load(){const d=await api("/api/dashboard");const c=d.connection||{};
+ $("externalid").textContent=c.external_id||"—";$("principal").textContent=d.principal_arn||"ask operator (CLOUDCOST_PRINCIPAL_ARN)";
+ $("rolearn").value=c.role_arn||"";if(c.region)$("region").value=c.region;$("allregions").checked=!!c.all_regions;
+ $("connstatus").innerHTML=c.verified?`<span class="ok">✅ Connected to AWS account ${esc(c.account_id)}</span>`:'<span class="muted">Not validated yet.</span>';
+ $("scanbtn").disabled=!c.verified;
+ if(d.latest_scan)$("scanstatus").textContent="Latest scan: "+d.latest_scan.status+" · "+new Date(d.latest_scan.created_at).toLocaleString();
+ if(d.report){report=d.report;renderStats(d);renderFindings();renderGaps();}
+ const h=await api("/api/scans");
+ $("history").innerHTML=h.scans.length?h.scans.map(s=>`<div>${new Date(s.created_at).toLocaleString()} — <b>${esc(s.status)}</b>`+
+  (s.total_savings!=null?` · $${s.total_savings.toFixed(2)}/mo waste · security score ${s.security_score}`:"")+
+  (s.error?` · <span class="err">${esc(s.error)}</span>`:"")+`</div>`).join(""):"No scans yet.";
+ if(d.latest_scan&&(d.latest_scan.status==="running"||d.latest_scan.status==="queued"))setTimeout(load,4000);}
+function renderStats(d){const r=d.report;
+ $("stats").innerHTML=`
+ <div class="card stat"><div class="label">💸 Monthly waste</div><div class="value">$${r.total_savings.toFixed(2)}</div><div class="sub">${r.cost_count} cost findings · $${(r.total_savings*12).toFixed(0)}/yr</div></div>
+ <div class="card stat"><div class="label">🛡️ Security score</div><div class="value">${d.security_score}/100</div><div class="sub">${r.security_count} security findings</div></div>
+ <div class="card stat"><div class="label">Critical / High</div><div class="value">${r.critical_count} / ${r.high_count}</div><div class="sub">fix criticals first</div></div>
+ <div class="card stat"><div class="label">Account</div><div class="value" style="font-size:20px">${esc(r.account_id)}</div><div class="sub">${new Date(r.scan_date).toLocaleString()}</div></div>`;
+ if(d.trend&&d.trend.has_previous){$("trendcard").classList.remove("hidden");
+  $("trend").textContent=`${d.trend.fixed_findings} fixed · ${d.trend.new_findings} new · waste ${d.trend.savings_delta<=0?"▼":"▲"} $${Math.abs(d.trend.savings_delta).toFixed(2)}/mo · security findings ${d.trend.security_delta<=0?"▼":"▲"} ${Math.abs(d.trend.security_delta)}`;}}
+function renderGaps(){const gaps=(report.coverage||[]).filter(c=>c.status==="failed");
+ $("gapcard").classList.toggle("hidden",!gaps.length);
+ $("gaps").innerHTML=gaps.map(g=>`<div><code>${esc(g.scanner)}</code> ${esc(g.region||"")} — ${esc(g.error||"")}</div>`).join("");}
+function setFilter(f){filter=f;renderFindings();}
+function renderFindings(){$("findingscard").classList.remove("hidden");
+ const rows=report.findings.filter(f=>filter==="all"||f.category===filter||f.severity===filter)
+ .sort((a,b)=>(b.monthly_cost-a.monthly_cost));
+ $("findings").innerHTML=rows.map(f=>`<tr><td class="sev ${esc(f.severity)}">${esc(f.severity)}<br><span class="muted">${esc(f.category||"cost")}</span></td>
+ <td><b>${esc(f.title)}</b><div class="muted">${esc(f.description)}</div>
+ ${f.evidence?`<div>Evidence: <code>${esc(f.evidence)}</code></div>`:""}
+ ${f.remediation||f.action?`<div>Fix: ${esc(f.remediation||f.action)}</div>`:""}
+ ${f.cli_command?`<details><summary>CLI command</summary><pre>${esc(f.cli_command)}</pre></details>`:""}
+ ${(f.references||[]).length?`<div class="muted">${f.references.map(esc).join(" · ")}</div>`:""}</td>
+ <td>${esc(f.resource_type)}<br><code>${esc(f.resource_id)}</code><br><span class="muted">${esc(f.region)}</span></td>
+ <td>${f.monthly_cost?"$"+f.monthly_cost.toFixed(2):"—"}</td></tr>`).join("")||'<tr><td colspan="4" class="muted">No findings in this filter.</td></tr>';}
+async function saveAndValidate(){$("connstatus").textContent="Saving…";
+ try{await api("/api/connection",{method:"POST",body:JSON.stringify({role_arn:$("rolearn").value,region:$("region").value,all_regions:$("allregions").checked})});
+ $("connstatus").textContent="Validating role assumption…";
+ const d=await api("/api/connection/validate",{method:"POST",body:"{}"});
+ $("connstatus").innerHTML=`<span class="ok">✅ Connected to AWS account ${esc(d.connection.account_id)}</span>`;load();
+ }catch(e){$("connstatus").innerHTML=`<span class="err">${esc(e.message)}</span>`;}}
+async function startScan(){try{await api("/api/scans",{method:"POST",body:"{}"});
+ $("scanstatus").textContent="Scan running…";setTimeout(load,2000);}
+ catch(e){$("scanstatus").innerHTML=`<span class="err">${esc(e.message)}</span>`;}}
+(async()=>{try{const d=await api("/api/me");csrf=d.csrf_token;showApp(d.email);}
+ catch(e){$("auth").classList.remove("hidden");}})();
+</script></body></html>
