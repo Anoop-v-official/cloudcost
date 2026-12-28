@@ -34,3 +34,5 @@ report*.json
 
 # Vendor (use go mod)
 /vendor/
+
+data/

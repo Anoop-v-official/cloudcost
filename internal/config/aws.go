@@ -10,8 +10,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
-// LoadAWSConfig loads AWS configuration with optional profile and cross-account role
+// LoadAWSConfig loads AWS configuration with optional profile and cross-account role.
 func LoadAWSConfig(ctx context.Context, profile, region, roleARN string) (aws.Config, error) {
+	return LoadAWSConfigExternal(ctx, profile, region, roleARN, "")
+}
+
+// LoadAWSConfigExternal additionally passes an ExternalId when assuming a
+// cross-account role. The web app generates one ExternalId per connection so
+// a leaked role ARN alone cannot be used by another CloudCost tenant
+// (confused-deputy protection).
+func LoadAWSConfigExternal(ctx context.Context, profile, region, roleARN, externalID string) (aws.Config, error) {
 	var opts []func(*awsconfig.LoadOptions) error
 
 	if profile != "" {
@@ -29,7 +37,13 @@ func LoadAWSConfig(ctx context.Context, profile, region, roleARN string) (aws.Co
 	// If a role ARN is provided, assume the cross-account role
 	if roleARN != "" {
 		stsClient := sts.NewFromConfig(cfg)
-		creds := stscreds.NewAssumeRoleProvider(stsClient, roleARN)
+		var roleOpts []func(*stscreds.AssumeRoleOptions)
+		if externalID != "" {
+			roleOpts = append(roleOpts, func(o *stscreds.AssumeRoleOptions) {
+				o.ExternalID = aws.String(externalID)
+			})
+		}
+		creds := stscreds.NewAssumeRoleProvider(stsClient, roleARN, roleOpts...)
 		cfg.Credentials = aws.NewCredentialsCache(creds)
 	}
 

@@ -5,16 +5,15 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 
 	"github.com/Anoop-v-official/cloudcost/internal/config"
+	"github.com/Anoop-v-official/cloudcost/internal/engine"
 	"github.com/Anoop-v-official/cloudcost/internal/ignore"
 	"github.com/Anoop-v-official/cloudcost/internal/interactive"
 	"github.com/Anoop-v-official/cloudcost/internal/models"
 	"github.com/Anoop-v-official/cloudcost/internal/reporter"
-	"github.com/Anoop-v-official/cloudcost/internal/scanner"
 )
 
 var (
@@ -94,31 +93,6 @@ remediation shown by 'cloudcost scan --security'.`,
 	}
 }
 
-// collector accumulates findings and per-check coverage.
-type collector struct {
-	findings []models.Finding
-	coverage []models.CoverageEntry
-}
-
-func (c *collector) run(ctx context.Context, name, region string,
-	fn func(context.Context) ([]models.Finding, error)) {
-	found, err := fn(ctx)
-	entry := models.CoverageEntry{Scanner: name, Region: region, Status: "scanned", Findings: len(found)}
-	if err != nil {
-		entry.Status = "failed"
-		entry.Error = err.Error()
-		entry.Findings = 0
-	} else {
-		c.findings = append(c.findings, found...)
-	}
-	c.coverage = append(c.coverage, entry)
-}
-
-func (c *collector) add(found []models.Finding, coverage []models.CoverageEntry) {
-	c.findings = append(c.findings, found...)
-	c.coverage = append(c.coverage, coverage...)
-}
-
 func runScan(cmd *cobra.Command, args []string) error {
 	ctx := context.Background()
 	runCost := !securityOnly || costOnly
@@ -150,28 +124,15 @@ func runScan(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  🌍 Regions: %v\n", regions)
 	fmt.Printf("  🔎 Checks: cost=%v security=%v\n\n", runCost, runSecurity)
 
-	c := &collector{}
-	for _, r := range regions {
-		if len(regions) > 1 {
-			fmt.Printf("  🔍 Scanning %s...\n", r)
-		}
-		if runCost {
-			scanCostRegion(ctx, cfg, r, c)
-		}
-		if runSecurity {
-			fmt.Printf("    🛡️  Running security checks...")
-			found, coverage := scanner.NewSecurityScanner(cfg, r).ScanRegion(ctx)
-			c.add(found, coverage)
-			color.New(color.FgGreen).Println(" ✓")
-		}
-	}
-	if runSecurity {
-		// IAM, S3 and CloudTrail are account-global: run once, not per region.
-		fmt.Printf("    🛡️  Running global security checks (IAM, S3, CloudTrail)...")
-		found, coverage := scanner.NewSecurityScanner(cfg, regions[0]).ScanGlobal(ctx)
-		c.add(found, coverage)
-		color.New(color.FgGreen).Println(" ✓")
-	}
+	findingsRaw, coverage := engine.Run(ctx, cfg, engine.Options{
+		Regions: regions, Cost: runCost, Security: runSecurity,
+		SnapshotAge: snapshotAge, AMIAge: amiAge,
+		Progress: func(stage string) { fmt.Printf("    🔎 %s...\n", stage) },
+	})
+	c := struct {
+		findings []models.Finding
+		coverage []models.CoverageEntry
+	}{findingsRaw, coverage}
 
 	findings := c.findings
 	ignored := 0
@@ -215,69 +176,4 @@ func loadIgnoreStore() (*ignore.Store, error) {
 		return nil, err
 	}
 	return ignore.Load(path)
-}
-
-func scanCostRegion(ctx context.Context, cfg aws.Config, r string, c *collector) {
-	green := color.New(color.FgGreen)
-
-	fmt.Printf("    📦 Scanning EBS volumes & snapshots...")
-	ebs := scanner.NewEBSScanner(cfg, r)
-	c.run(ctx, "cost:ebs-unattached", r, ebs.ScanUnattachedVolumes)
-	c.run(ctx, "cost:ebs-gp2", r, ebs.ScanGP2Volumes)
-	c.run(ctx, "cost:ebs-old-snapshots", r, func(ctx context.Context) ([]models.Finding, error) {
-		return ebs.ScanOldSnapshots(ctx, snapshotAge)
-	})
-	c.run(ctx, "cost:ebs-oversized", r, ebs.ScanOversizedVolumes)
-	green.Println(" ✓")
-
-	fmt.Printf("    🖥️  Scanning EC2 instances & IPs...")
-	ec2s := scanner.NewEC2Scanner(cfg, r)
-	c.run(ctx, "cost:elastic-ips", r, ec2s.ScanUnusedElasticIPs)
-	c.run(ctx, "cost:ec2-underutilized", r, ec2s.ScanUnderutilizedInstances)
-	c.run(ctx, "cost:ec2-stopped", r, ec2s.ScanStoppedInstancesWithVolumes)
-	c.run(ctx, "cost:old-amis", r, func(ctx context.Context) ([]models.Finding, error) {
-		return ec2s.ScanOldAMIs(ctx, amiAge)
-	})
-	green.Println(" ✓")
-
-	fmt.Printf("    🌐 Scanning Load Balancers & NAT Gateways...")
-	net := scanner.NewNetworkScanner(cfg, r)
-	c.run(ctx, "cost:nat-gateways", r, net.ScanNATGateways)
-	c.run(ctx, "cost:idle-load-balancers", r, net.ScanIdleLoadBalancers)
-	c.run(ctx, "cost:orphaned-target-groups", r, net.ScanOrphanedTargetGroups)
-	green.Println(" ✓")
-
-	fmt.Printf("    ⚡ Analyzing instance right-sizing...")
-	c.run(ctx, "cost:right-sizing", r, scanner.NewRightSizeScanner(cfg, r).ScanOverProvisioned)
-	green.Println(" ✓")
-
-	fmt.Printf("    🕐 Detecting auto-stop/start candidates...")
-	c.run(ctx, "cost:scheduling", r, scanner.NewScheduleScanner(cfg, r).ScanScheduleCandidates)
-	green.Println(" ✓")
-
-	fmt.Printf("    🗄️  Scanning RDS & DocumentDB...")
-	rds := scanner.NewRDSScanner(cfg, r)
-	c.run(ctx, "cost:rds-idle", r, rds.ScanIdleRDSInstances)
-	c.run(ctx, "cost:documentdb", r, rds.ScanDocumentDBClusters)
-	green.Println(" ✓")
-
-	fmt.Printf("    ☸️  Scanning EKS clusters...")
-	c.run(ctx, "cost:eks", r, scanner.NewEKSScanner(cfg, r).ScanEKSClusters)
-	green.Println(" ✓")
-
-	fmt.Printf("    🪣 Scanning S3 buckets...")
-	c.run(ctx, "cost:s3", r, scanner.NewS3Scanner(cfg, r).ScanS3Buckets)
-	green.Println(" ✓")
-
-	fmt.Printf("    ⚡ Scanning Lambda functions...")
-	c.run(ctx, "cost:lambda", r, scanner.NewLambdaScanner(cfg, r).ScanLambdaFunctions)
-	green.Println(" ✓")
-
-	fmt.Printf("    📝 Scanning CloudWatch Log groups...")
-	c.run(ctx, "cost:cloudwatch-logs", r, scanner.NewCloudWatchLogsScanner(cfg, r).ScanLogGroups)
-	green.Println(" ✓")
-
-	fmt.Printf("    🔴 Scanning ElastiCache clusters...")
-	c.run(ctx, "cost:elasticache", r, scanner.NewElastiCacheScanner(cfg, r).ScanElastiCacheClusters)
-	green.Println(" ✓")
 }
